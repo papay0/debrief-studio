@@ -1,66 +1,80 @@
-import * as ort from "onnxruntime-web";
-
-const MODEL_URL = "/models/rvm_mobilenetv3_fp32.onnx";
+// Thin main-thread client around the ONNX matting worker. Keeps the same
+// public shape the Studio code already uses.
 
 export const MATTE_W = 320;
 export const MATTE_H = 180;
 
-const DOWNSAMPLE_RATIO = 0.6;
+type Resolver = (res: { alpha?: Uint8ClampedArray }) => void;
+type Rejecter = (err: Error) => void;
 
-let wasmConfigured = false;
-function configureOrt() {
-  if (wasmConfigured) return;
-  ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.24.3/dist/";
-  ort.env.wasm.numThreads = Math.max(1, Math.min(4, navigator.hardwareConcurrency || 2));
-  wasmConfigured = true;
+class MattingClient {
+  private worker: Worker;
+  private seq = 0;
+  private resolvers = new Map<number, Resolver>();
+  private rejecters = new Map<number, Rejecter>();
+
+  constructor(worker: Worker) {
+    this.worker = worker;
+    worker.addEventListener("message", (e: MessageEvent) => {
+      const { id, ok, alpha, error } = e.data ?? {};
+      if (typeof id !== "number") return;
+      const resolve = this.resolvers.get(id);
+      const reject = this.rejecters.get(id);
+      this.resolvers.delete(id);
+      this.rejecters.delete(id);
+      if (ok) resolve?.({ alpha });
+      else reject?.(new Error(error ?? "worker error"));
+    });
+    worker.addEventListener("error", (e) => {
+      const err = new Error(e.message || "worker error");
+      this.rejecters.forEach((r) => r(err));
+      this.resolvers.clear();
+      this.rejecters.clear();
+    });
+  }
+
+  request(
+    msg: Record<string, unknown>,
+    transfer: Transferable[] = [],
+  ): Promise<{ alpha?: Uint8ClampedArray }> {
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      this.resolvers.set(id, resolve);
+      this.rejecters.set(id, reject);
+      this.worker.postMessage({ id, ...msg }, transfer);
+    });
+  }
+
+  terminate(): void {
+    this.worker.terminate();
+    this.resolvers.clear();
+    this.rejecters.clear();
+  }
 }
 
 export type Matter = {
-  session: ort.InferenceSession;
-  state: {
-    r1: ort.Tensor;
-    r2: ort.Tensor;
-    r3: ort.Tensor;
-    r4: ort.Tensor;
-  };
-  inCanvas: OffscreenCanvas;
-  inCtx: OffscreenCanvasRenderingContext2D;
   alphaImageData: ImageData;
   ready: boolean;
+  release: () => void;
+  client: MattingClient;
 };
 
-function zeroState(): ort.Tensor {
-  return new ort.Tensor("float32", new Float32Array([0]), [1, 1, 1, 1]);
-}
-
 export async function createMatter(): Promise<Matter> {
-  configureOrt();
-
-  const session = await ort.InferenceSession.create(MODEL_URL, {
-    executionProviders: ["wasm"],
-    graphOptimizationLevel: "all",
+  const worker = new Worker(new URL("./matting.worker.ts", import.meta.url), {
+    type: "module",
   });
-
-  const inCanvas = new OffscreenCanvas(MATTE_W, MATTE_H);
-  const inCtx = inCanvas.getContext("2d", {
-    willReadFrequently: true,
-  }) as OffscreenCanvasRenderingContext2D;
-
+  const client = new MattingClient(worker);
+  await client.request({ type: "init" });
   return {
-    session,
-    state: { r1: zeroState(), r2: zeroState(), r3: zeroState(), r4: zeroState() },
-    inCanvas,
-    inCtx,
     alphaImageData: new ImageData(MATTE_W, MATTE_H),
     ready: false,
+    release: () => client.terminate(),
+    client,
   };
 }
 
-export function resetMatterState(m: Matter) {
-  m.state.r1 = zeroState();
-  m.state.r2 = zeroState();
-  m.state.r3 = zeroState();
-  m.state.r4 = zeroState();
+export async function resetMatterState(m: Matter): Promise<void> {
+  await m.client.request({ type: "reset" });
   m.ready = false;
 }
 
@@ -72,52 +86,24 @@ export async function runMatting(
   cropSw: number,
   cropSh: number,
 ): Promise<void> {
-  const W = MATTE_W;
-  const H = MATTE_H;
-  const HW = W * H;
-
-  m.inCtx.drawImage(video, cropSx, cropSy, cropSw, cropSh, 0, 0, W, H);
-  const imageData = m.inCtx.getImageData(0, 0, W, H);
-
-  const srcData = new Float32Array(3 * HW);
-  const pixels = imageData.data;
-  for (let i = 0; i < HW; i++) {
-    const p = i * 4;
-    srcData[i] = pixels[p] / 255;
-    srcData[HW + i] = pixels[p + 1] / 255;
-    srcData[2 * HW + i] = pixels[p + 2] / 255;
-  }
-
-  const src = new ort.Tensor("float32", srcData, [1, 3, H, W]);
-  const downsample_ratio = new ort.Tensor(
-    "float32",
-    new Float32Array([DOWNSAMPLE_RATIO]),
-    [1],
+  const bitmap = await createImageBitmap(
+    video,
+    cropSx,
+    cropSy,
+    cropSw,
+    cropSh,
+    {
+      resizeWidth: MATTE_W,
+      resizeHeight: MATTE_H,
+      resizeQuality: "medium",
+    },
   );
-
-  const results = await m.session.run({
-    src,
-    r1i: m.state.r1,
-    r2i: m.state.r2,
-    r3i: m.state.r3,
-    r4i: m.state.r4,
-    downsample_ratio,
-  });
-
-  m.state.r1 = results.r1o as ort.Tensor;
-  m.state.r2 = results.r2o as ort.Tensor;
-  m.state.r3 = results.r3o as ort.Tensor;
-  m.state.r4 = results.r4o as ort.Tensor;
-
-  const pha = results.pha.data as Float32Array;
-  const alpha = m.alphaImageData.data;
-  for (let i = 0; i < HW; i++) {
-    const v = Math.round(pha[i] * 255);
-    const p = i * 4;
-    alpha[p] = 255;
-    alpha[p + 1] = 255;
-    alpha[p + 2] = 255;
-    alpha[p + 3] = v;
+  const { alpha } = await m.client.request(
+    { type: "infer", bitmap },
+    [bitmap],
+  );
+  if (alpha) {
+    m.alphaImageData.data.set(alpha);
+    m.ready = true;
   }
-  m.ready = true;
 }

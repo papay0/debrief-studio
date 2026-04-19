@@ -386,7 +386,7 @@ export function Studio() {
     return () => {
       cancelled = true;
       cancelAnimationFrame(raf);
-      matterRef.current?.session.release?.();
+      matterRef.current?.release();
       matterRef.current = null;
     };
   }, []);
@@ -436,7 +436,9 @@ export function Studio() {
         await video.play();
         prev?.getTracks().forEach((t) => t.stop());
 
-        if (matterRef.current) resetMatterState(matterRef.current);
+        if (matterRef.current) {
+          void resetMatterState(matterRef.current);
+        }
 
         const devs = await navigator.mediaDevices.enumerateDevices();
         if (cancelled) return;
