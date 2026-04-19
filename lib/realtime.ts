@@ -28,10 +28,25 @@ function formatSearchResults(data: TavilyResponse): string {
   return parts.join("\n\n");
 }
 
+export type SearchResultPreview = {
+  title: string;
+  url: string;
+  domain: string;
+};
+
 export type ToolCallbacks = {
   onToolStart?: (name: string) => void;
   onToolEnd?: (name: string) => void;
+  onSearchResult?: (preview: SearchResultPreview) => void;
 };
+
+function domainOf(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return url;
+  }
+}
 
 async function handleServerEvent(
   raw: unknown,
@@ -76,6 +91,14 @@ async function handleServerEvent(
       } else {
         const data = (await resp.json()) as TavilyResponse;
         output = formatSearchResults(data);
+        const top = data.results?.[0];
+        if (top?.url && callbacks.onSearchResult) {
+          callbacks.onSearchResult({
+            title: top.title ?? "Untitled",
+            url: top.url,
+            domain: domainOf(top.url),
+          });
+        }
       }
     } catch (err) {
       output = `Search network error: ${err instanceof Error ? err.message : String(err)}. Tell the host we couldn't search.`;
@@ -140,12 +163,13 @@ export type StartOptions = {
   briefing?: string;
   onToolStart?: (name: string) => void;
   onToolEnd?: (name: string) => void;
+  onSearchResult?: (preview: SearchResultPreview) => void;
 };
 
 export async function startRealtimeSession(
   opts: StartOptions,
 ): Promise<RealtimeHandle> {
-  const { persona, briefing, onToolStart, onToolEnd } = opts;
+  const { persona, briefing, onToolStart, onToolEnd, onSearchResult } = opts;
   const sessionResp = await fetch("/api/realtime/session", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -209,7 +233,7 @@ export async function startRealtimeSession(
   await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
 
   dc.addEventListener("message", (event) => {
-    handleServerEvent(event.data, dc, { onToolStart, onToolEnd }).catch((err) => {
+    handleServerEvent(event.data, dc, { onToolStart, onToolEnd, onSearchResult }).catch((err) => {
       console.error("[realtime] server event handler failed", err);
     });
   });

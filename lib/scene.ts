@@ -39,7 +39,7 @@ export const STATIONS: Record<StationId, { furnitureX: number; avatarX: number }
   desk:   { furnitureX: 1800, avatarX: 1720 },
 };
 
-const FLOOR_Y = 1010; // baseline where stations sit
+const FLOOR_Y = 965; // baseline = top of the lower-third bar (stations sit on it)
 
 function px(
   ctx: CanvasRenderingContext2D,

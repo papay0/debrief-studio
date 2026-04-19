@@ -31,6 +31,12 @@ import {
   type RecorderHandle,
 } from "@/lib/recorder";
 import {
+  drawChrome,
+  computeContentLayout,
+  drawContentPanel,
+  drawCameraPanel,
+} from "@/lib/chrome";
+import {
   Select,
   SelectContent,
   SelectItem,
@@ -44,12 +50,14 @@ const W = 1920;
 const H = 1080;
 
 const PERSON_RECT = { x: 0, y: 0, w: 1920, h: 1080 };
-const AVATAR_Y = 890;
+const AVATAR_Y = 893; // feet line up with the top of the lower-third bar
 const SAFE_SIDE_HYSTERESIS = 220;
 const WANDER_MIN_MS = 7000;
 const WANDER_MAX_MS = 14000;
 const ARRIVAL_EPSILON = 10;
 const RESEARCH_LINGER_MS = 2500;
+const SHOW_NAME = "DEBRIEF";
+const SOURCE_CARD_MS = 6500;
 
 type SceneState =
   | { kind: "at"; station: StationId; nextWanderAt: number }
@@ -114,6 +122,10 @@ export function Studio() {
   const [connectionState, setConnectionState] = useState<
     "idle" | "connecting" | "live" | "error"
   >("idle");
+  const connectionStateRef = useRef<"idle" | "connecting" | "live" | "error">(
+    "idle",
+  );
+  connectionStateRef.current = connectionState;
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [shareFlash, setShareFlash] = useState(false);
 
@@ -121,6 +133,26 @@ export function Studio() {
   const [recordDurationMs, setRecordDurationMs] = useState(0);
   const [recordError, setRecordError] = useState<string | null>(null);
   const recorderRef = useRef<RecorderHandle | null>(null);
+  const offlineMicRef = useRef<MediaStream | null>(null);
+
+  const [contentMode, setContentMode] = useState(false);
+  const contentModeRef = useRef(false);
+  contentModeRef.current = contentMode;
+  const contentImageRef = useRef<HTMLImageElement | null>(null);
+  const contentFileInputRef = useRef<HTMLInputElement>(null);
+  const contentScrollRef = useRef(0);
+  const contentMaxScrollRef = useRef(0);
+  const [urlInput, setUrlInput] = useState("");
+  const [loadingUrl, setLoadingUrl] = useState(false);
+  const lastSearchRef = useRef<{ title: string; domain: string; at: number } | null>(
+    null,
+  );
+  const briefingRef = useRef("");
+  briefingRef.current = briefing;
+  const personaRef = useRef<PersonaId>("sassy");
+  personaRef.current = persona;
+  const isRecordingRef = useRef(false);
+  isRecordingRef.current = isRecording;
 
   const bgImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const matterRef = useRef<Matter | null>(null);
@@ -188,6 +220,17 @@ export function Studio() {
     personCanvas.height = H;
     const personCtx = personCanvas.getContext("2d")!;
 
+    const sceneCanvas = document.createElement("canvas");
+    sceneCanvas.width = W;
+    sceneCanvas.height = H;
+    const sceneCtx = sceneCanvas.getContext("2d")!;
+
+    // Second offscreen canvas for Claudio's PIP (scene without the person).
+    const claudioCanvas = document.createElement("canvas");
+    claudioCanvas.width = W;
+    claudioCanvas.height = H;
+    const claudioCtx = claudioCanvas.getContext("2d")!;
+
     const alphaCanvas = document.createElement("canvas");
     alphaCanvas.width = MATTE_W;
     alphaCanvas.height = MATTE_H;
@@ -254,7 +297,7 @@ export function Studio() {
       }
 
       const bgImg = bgImagesRef.current.get(bgRef.current.id) ?? null;
-      renderBackground(ctx, bgImg, W, H);
+      renderBackground(sceneCtx, bgImg, W, H);
 
       const now = performance.now();
 
@@ -271,13 +314,6 @@ export function Studio() {
 
       const researching =
         researchingRef.current || now < researchUntilRef.current;
-
-      drawOffice(ctx, {
-        flipped,
-        researching,
-        time: now,
-        canvasW: W,
-      });
 
       if (matter?.ready) {
         personCtx.clearRect(0, 0, W, H);
@@ -300,7 +336,7 @@ export function Studio() {
         personCtx.globalCompositeOperation = "source-over";
         personCtx.restore();
 
-        ctx.drawImage(personCanvas, 0, 0);
+        sceneCtx.drawImage(personCanvas, 0, 0);
       }
 
       let amp = 0;
@@ -371,14 +407,103 @@ export function Studio() {
       op.y += (targetY - op.y) * 0.08;
       op.vx = op.x - prevX;
 
-      drawAvatar(ctx, {
-        cx: op.x,
-        cy: op.y,
-        vx: op.vx,
+      // Render a Claudio-only scene (bg + office + avatar) for the right
+      // PIP in content mode. Done every frame since avatar/office animate.
+      renderBackground(claudioCtx, bgImg, W, H);
+      drawOffice(claudioCtx, {
+        flipped: false,
+        researching,
+        time: now,
+        canvasW: W,
+      });
+      drawAvatar(claudioCtx, {
+        cx: W / 2,
+        cy: AVATAR_Y,
+        vx: 0,
         amp,
         talking,
         time: now,
       });
+
+      // Final composite to the visible canvas.
+      if (contentModeRef.current && contentImageRef.current) {
+        const layout = computeContentLayout({ W, H });
+        ctx.fillStyle = "#0a0a0a";
+        ctx.fillRect(0, 0, W, H);
+        const { maxScroll } = drawContentPanel(
+          ctx,
+          contentImageRef.current,
+          layout.content,
+          contentScrollRef.current,
+        );
+        contentMaxScrollRef.current = maxScroll;
+        if (contentScrollRef.current > maxScroll) {
+          contentScrollRef.current = maxScroll;
+        }
+        drawCameraPanel(ctx, sceneCanvas, layout.cameraLeft, W, H);
+        drawCameraPanel(ctx, claudioCanvas, layout.cameraRight, W, H);
+      } else {
+        ctx.drawImage(sceneCanvas, 0, 0);
+      }
+
+      const briefingText = briefingRef.current;
+      const briefingLines = briefingText
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const cs = connectionStateRef.current;
+      const stateFallback =
+        cs === "live"
+          ? "LIVE ON DEBRIEF"
+          : cs === "connecting"
+            ? "CONNECTING…"
+            : "READY TO ROLL";
+      const segmentTitle = briefingLines[0] || stateFallback;
+      const topics = briefingLines.slice(1, 5);
+
+      const search = lastSearchRef.current;
+      const lastSearch =
+        search && now - search.at < SOURCE_CARD_MS ? search : null;
+
+      const personaDef = PERSONAS[personaRef.current];
+
+      drawChrome(
+        ctx,
+        {
+          time: now,
+          now: new Date(),
+          personaLabel: personaDef.label,
+          personaHandle: "@CLAUDIO",
+          segmentTitle,
+          topics,
+          recording: isRecordingRef.current,
+          recordElapsedMs: recorderRef.current?.getDurationMs() ?? 0,
+          lastSearch,
+          showName: SHOW_NAME,
+        },
+        W,
+        H,
+      );
+
+      // Office + avatar draw ON TOP of chrome so they visually sit on
+      // the lower-third bar like a ledge. Suppressed in content mode —
+      // that layout uses a smaller camera PIP, no diorama.
+      if (!contentModeRef.current) {
+        drawOffice(ctx, {
+          flipped,
+          researching,
+          time: now,
+          canvasW: W,
+        });
+        drawAvatar(ctx, {
+          cx: op.x,
+          cy: op.y,
+          vx: op.vx,
+          amp,
+          talking,
+          time: now,
+        });
+      }
     }
 
     raf = requestAnimationFrame(loop);
@@ -481,6 +606,8 @@ export function Studio() {
         /* */
       });
       recorderRef.current = null;
+      offlineMicRef.current?.getTracks().forEach((t) => t.stop());
+      offlineMicRef.current = null;
       realtimeRef.current?.stop();
       realtimeRef.current = null;
       audioCtxRef.current?.close();
@@ -522,6 +649,13 @@ export function Studio() {
             researchUntilRef.current = performance.now() + RESEARCH_LINGER_MS;
           }
         },
+        onSearchResult: (preview) => {
+          lastSearchRef.current = {
+            title: preview.title,
+            domain: preview.domain,
+            at: performance.now(),
+          };
+        },
       });
       realtimeRef.current = handle;
 
@@ -550,20 +684,30 @@ export function Studio() {
   }
 
   async function startRecording() {
-    const handle = realtimeRef.current;
     const canvas = canvasRef.current;
-    if (!handle || !canvas || isRecording) return;
+    if (!canvas || isRecording) return;
     setRecordError(null);
     try {
-      const rec = startRecorder({
-        canvas,
-        audioStreams: [handle.localStream, handle.remoteStream],
-      });
+      const streams: MediaStream[] = [];
+      const handle = realtimeRef.current;
+      if (handle) {
+        streams.push(handle.localStream, handle.remoteStream);
+      } else {
+        const mic = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: false,
+        });
+        offlineMicRef.current = mic;
+        streams.push(mic);
+      }
+      const rec = startRecorder({ canvas, audioStreams: streams });
       recorderRef.current = rec;
       setRecordDurationMs(0);
       setIsRecording(true);
     } catch (e) {
       setRecordError(e instanceof Error ? e.message : String(e));
+      offlineMicRef.current?.getTracks().forEach((t) => t.stop());
+      offlineMicRef.current = null;
     }
   }
 
@@ -577,6 +721,9 @@ export function Studio() {
       downloadBlob(blob, filename);
     } catch (e) {
       setRecordError(e instanceof Error ? e.message : String(e));
+    } finally {
+      offlineMicRef.current?.getTracks().forEach((t) => t.stop());
+      offlineMicRef.current = null;
     }
   }
 
@@ -588,6 +735,88 @@ export function Studio() {
     }, 250);
     return () => window.clearInterval(id);
   }, [isRecording]);
+
+  function loadContentImage(blob: Blob) {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      contentImageRef.current = img;
+      setContentMode(true);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      setRecordError("Failed to load content image.");
+    };
+    img.src = url;
+  }
+
+  function onContentFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    loadContentImage(file);
+    e.target.value = "";
+  }
+
+  function loadContentFromUrl(url: string) {
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    setLoadingUrl(true);
+    setRecordError(null);
+    const img = new Image();
+    img.onload = () => {
+      contentImageRef.current = img;
+      contentScrollRef.current = 0;
+      setContentMode(true);
+      setLoadingUrl(false);
+    };
+    img.onerror = () => {
+      setRecordError("Failed to load URL screenshot.");
+      setLoadingUrl(false);
+    };
+    img.src = `/api/screenshot?url=${encodeURIComponent(trimmed)}`;
+  }
+
+  function clearContent() {
+    contentImageRef.current = null;
+    setContentMode(false);
+  }
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    function onWheel(e: WheelEvent) {
+      if (!contentModeRef.current) return;
+      e.preventDefault();
+      contentScrollRef.current = Math.max(
+        0,
+        Math.min(
+          contentMaxScrollRef.current,
+          contentScrollRef.current + e.deltaY,
+        ),
+      );
+    }
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", onWheel);
+  }, []);
+
+  useEffect(() => {
+    function onPaste(e: ClipboardEvent) {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const it of items) {
+        if (it.type.startsWith("image/")) {
+          const f = it.getAsFile();
+          if (f) {
+            loadContentImage(f);
+            e.preventDefault();
+            return;
+          }
+        }
+      }
+    }
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, []);
 
   function shareWithClaudio() {
     const handle = realtimeRef.current;
@@ -626,48 +855,39 @@ export function Studio() {
   const isConnecting = connectionState === "connecting";
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col">
-      <header className="px-6 py-4 border-b border-zinc-900 flex items-center justify-between">
-        <div className="flex items-baseline gap-3">
-          <h1 className="text-lg font-semibold tracking-tight">Debrief Studio</h1>
-          <span className="text-xs text-zinc-500">news-desk, but the co-host is AI</span>
-        </div>
-        <span className="text-xs text-zinc-500">
-          {isLive ? "Live" : isConnecting ? "Connecting…" : status}
-        </span>
-      </header>
-
-      <main className="flex-1 flex flex-col items-center justify-center p-6 gap-5">
-        <div className="w-full max-w-6xl aspect-video rounded-xl overflow-hidden border border-zinc-800 bg-black shadow-2xl shadow-black/40">
-          <canvas ref={canvasRef} width={W} height={H} className="w-full h-full" />
-        </div>
-
-        <video ref={videoRef} playsInline muted className="hidden" />
-        <audio ref={audioRef} autoPlay className="hidden" />
-
-        <div className="w-full max-w-6xl flex flex-col gap-2">
-          <label className="text-xs text-zinc-400 uppercase tracking-wide">
-            Briefing — paste article text, notes, or context for this segment
-          </label>
-          <Textarea
-            value={briefing}
-            onChange={(e) => setBriefing(e.target.value)}
-            placeholder="e.g. OpenAI just announced… / Paste article body here. Claudio will read this before the conversation starts."
-            rows={4}
-            disabled={isLive || isConnecting}
-            className="font-mono text-xs bg-zinc-900/60 border-zinc-800 resize-y"
+    <div className="h-screen bg-zinc-950 text-zinc-100 flex overflow-hidden">
+      <main className="flex-1 flex items-center justify-center p-4 min-w-0">
+        <div className="w-full h-full max-h-full rounded-xl overflow-hidden border border-zinc-800 bg-black shadow-2xl shadow-black/40 flex items-center justify-center">
+          <canvas
+            ref={canvasRef}
+            width={W}
+            height={H}
+            className="w-auto h-auto max-w-full max-h-full"
           />
         </div>
+        <video ref={videoRef} playsInline muted className="hidden" />
+        <audio ref={audioRef} autoPlay className="hidden" />
+      </main>
 
-        <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-3">
-          <div className="flex items-center gap-3">
-            <label className="text-sm text-zinc-400">Camera</label>
+      <aside className="w-[380px] shrink-0 border-l border-zinc-900 flex flex-col h-full overflow-y-auto">
+        <div className="px-5 py-4 border-b border-zinc-900 flex items-baseline justify-between">
+          <div className="flex items-baseline gap-2">
+            <h1 className="text-base font-semibold tracking-tight">Debrief Studio</h1>
+          </div>
+          <span className="text-xs text-zinc-500">
+            {isLive ? "Live" : isConnecting ? "Connecting…" : status}
+          </span>
+        </div>
+
+        <div className="px-5 py-4 flex flex-col gap-4 flex-1">
+          <div className="flex flex-col gap-1.5">
+            <label className="text-xs text-zinc-400 uppercase tracking-wide">Camera</label>
             <Select
               value={deviceId ?? ""}
               onValueChange={(id) => setDeviceId(id || null)}
               disabled={cameras.length === 0}
             >
-              <SelectTrigger className="w-64">
+              <SelectTrigger className="w-full">
                 <SelectValue placeholder="Default camera" />
               </SelectTrigger>
               <SelectContent>
@@ -680,8 +900,8 @@ export function Studio() {
             </Select>
           </div>
 
-          <div className="flex items-center gap-3">
-            <label className="text-sm text-zinc-400">Background</label>
+          <div className="flex flex-col gap-1.5">
+            <label className="text-xs text-zinc-400 uppercase tracking-wide">Background</label>
             <Select
               value={bg.id}
               onValueChange={(id) => {
@@ -689,7 +909,7 @@ export function Studio() {
                 if (next) setBg(next);
               }}
             >
-              <SelectTrigger className="w-52">
+              <SelectTrigger className="w-full">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -702,14 +922,14 @@ export function Studio() {
             </Select>
           </div>
 
-          <div className="flex items-center gap-3">
-            <label className="text-sm text-zinc-400">Persona</label>
+          <div className="flex flex-col gap-1.5">
+            <label className="text-xs text-zinc-400 uppercase tracking-wide">Persona</label>
             <Select
               value={persona}
               onValueChange={(id) => setPersona(id as PersonaId)}
               disabled={isLive || isConnecting}
             >
-              <SelectTrigger className="w-48">
+              <SelectTrigger className="w-full">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -722,6 +942,82 @@ export function Studio() {
             </Select>
           </div>
 
+          <div className="flex flex-col gap-1.5">
+            <label className="text-xs text-zinc-400 uppercase tracking-wide">
+              Briefing
+            </label>
+            <Textarea
+              value={briefing}
+              onChange={(e) => setBriefing(e.target.value)}
+              placeholder="Line 1 → segment title. Rest → topic chips. Paste article text so Claudio reads it first."
+              rows={6}
+              disabled={isLive || isConnecting}
+              className="font-mono text-xs bg-zinc-900/60 border-zinc-800 resize-y"
+            />
+          </div>
+
+          <div className="flex flex-col gap-2">
+            <label className="text-xs text-zinc-400 uppercase tracking-wide">Content</label>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                loadContentFromUrl(urlInput);
+              }}
+              className="flex gap-2"
+            >
+              <input
+                type="url"
+                value={urlInput}
+                onChange={(e) => setUrlInput(e.target.value)}
+                placeholder="Paste a URL"
+                className="flex-1 min-w-0 rounded-md border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-sky-500"
+              />
+              <Button
+                type="submit"
+                variant="secondary"
+                disabled={loadingUrl || !urlInput.trim()}
+              >
+                {loadingUrl ? "…" : "Go"}
+              </Button>
+            </form>
+            <div className="flex gap-2">
+              <Button
+                onClick={() => contentFileInputRef.current?.click()}
+                variant="secondary"
+                className="flex-1"
+              >
+                📎 Image
+              </Button>
+              {contentMode && (
+                <Button onClick={clearContent} variant="secondary" className="flex-1">
+                  ✕ Hide
+                </Button>
+              )}
+            </div>
+            <input
+              ref={contentFileInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={onContentFileChange}
+            />
+          </div>
+
+          <div className="flex flex-col gap-2 pt-2 border-t border-zinc-900">
+            {isRecording ? (
+              <Button
+                onClick={stopRecording}
+                variant="secondary"
+                className="bg-red-500 text-white hover:bg-red-600 w-full"
+              >
+                <span className="inline-block w-2 h-2 rounded-full bg-white mr-2 animate-pulse" />
+                Stop &amp; Save · {formatDuration(recordDurationMs)}
+              </Button>
+            ) : (
+              <Button onClick={startRecording} variant="secondary" className="w-full">
+                ● Record
+              </Button>
+            )}
           {isLive ? (
             <>
               <Button
@@ -731,47 +1027,30 @@ export function Studio() {
               >
                 {shareFlash ? "Shared ✓" : "Show Claudio"}
               </Button>
-              {isRecording ? (
-                <Button
-                  onClick={stopRecording}
-                  variant="secondary"
-                  className="bg-red-500 text-white hover:bg-red-600"
-                >
-                  <span className="inline-block w-2 h-2 rounded-full bg-white mr-2 animate-pulse" />
-                  Stop & Save · {formatDuration(recordDurationMs)}
-                </Button>
-              ) : (
-                <Button onClick={startRecording} variant="secondary">
-                  ● Record
-                </Button>
-              )}
               <Button onClick={endConversation} variant="destructive">
                 End conversation
               </Button>
             </>
           ) : (
-            <Button onClick={startConversation} disabled={isConnecting}>
+            <Button onClick={startConversation} disabled={isConnecting} className="w-full">
               {isConnecting ? "Connecting…" : "Talk to Claudio"}
             </Button>
           )}
-        </div>
+          </div>
 
-        {error && (
-          <div className="text-red-400 text-sm font-mono max-w-lg text-center">
-            {error}
-          </div>
-        )}
-        {connectionError && (
-          <div className="text-red-400 text-sm font-mono max-w-lg text-center">
-            {connectionError}
-          </div>
-        )}
-        {recordError && (
-          <div className="text-red-400 text-sm font-mono max-w-lg text-center">
-            Recording error: {recordError}
-          </div>
-        )}
-      </main>
+          {error && (
+            <div className="text-red-400 text-xs font-mono">{error}</div>
+          )}
+          {connectionError && (
+            <div className="text-red-400 text-xs font-mono">{connectionError}</div>
+          )}
+          {recordError && (
+            <div className="text-red-400 text-xs font-mono">
+              Recording error: {recordError}
+            </div>
+          )}
+        </div>
+      </aside>
     </div>
   );
 }
