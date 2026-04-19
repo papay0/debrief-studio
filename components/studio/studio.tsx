@@ -25,6 +25,12 @@ import {
   type RealtimeHandle,
 } from "@/lib/realtime";
 import {
+  startRecorder,
+  downloadBlob,
+  formatDuration,
+  type RecorderHandle,
+} from "@/lib/recorder";
+import {
   Select,
   SelectContent,
   SelectItem,
@@ -110,6 +116,11 @@ export function Studio() {
   >("idle");
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [shareFlash, setShareFlash] = useState(false);
+
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordDurationMs, setRecordDurationMs] = useState(0);
+  const [recordError, setRecordError] = useState<string | null>(null);
+  const recorderRef = useRef<RecorderHandle | null>(null);
 
   const bgImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const matterRef = useRef<Matter | null>(null);
@@ -464,13 +475,23 @@ export function Studio() {
 
   useEffect(() => {
     function cleanup() {
+      recorderRef.current?.stop().catch(() => {
+        /* */
+      });
+      recorderRef.current = null;
       realtimeRef.current?.stop();
       realtimeRef.current = null;
       audioCtxRef.current?.close();
       audioCtxRef.current = null;
       analyserRef.current = null;
     }
-    const onUnload = () => cleanup();
+    const onUnload = (e: BeforeUnloadEvent) => {
+      if (recorderRef.current) {
+        e.preventDefault();
+        e.returnValue = "Recording in progress — your take will be lost.";
+      }
+      cleanup();
+    };
     window.addEventListener("beforeunload", onUnload);
     window.addEventListener("pagehide", onUnload);
     return () => {
@@ -526,6 +547,46 @@ export function Studio() {
     }
   }
 
+  async function startRecording() {
+    const handle = realtimeRef.current;
+    const canvas = canvasRef.current;
+    if (!handle || !canvas || isRecording) return;
+    setRecordError(null);
+    try {
+      const rec = startRecorder({
+        canvas,
+        audioStreams: [handle.localStream, handle.remoteStream],
+      });
+      recorderRef.current = rec;
+      setRecordDurationMs(0);
+      setIsRecording(true);
+    } catch (e) {
+      setRecordError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function stopRecording() {
+    const rec = recorderRef.current;
+    if (!rec) return;
+    recorderRef.current = null;
+    setIsRecording(false);
+    try {
+      const { blob, filename } = await rec.stop();
+      downloadBlob(blob, filename);
+    } catch (e) {
+      setRecordError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  useEffect(() => {
+    if (!isRecording) return;
+    const id = window.setInterval(() => {
+      const rec = recorderRef.current;
+      if (rec) setRecordDurationMs(rec.getDurationMs());
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [isRecording]);
+
   function shareWithClaudio() {
     const handle = realtimeRef.current;
     const canvas = canvasRef.current;
@@ -546,7 +607,10 @@ export function Studio() {
     }
   }
 
-  function endConversation() {
+  async function endConversation() {
+    if (recorderRef.current) {
+      await stopRecording();
+    }
     realtimeRef.current?.stop();
     realtimeRef.current = null;
     audioCtxRef.current?.close();
@@ -665,6 +729,20 @@ export function Studio() {
               >
                 {shareFlash ? "Shared ✓" : "Show Claudio"}
               </Button>
+              {isRecording ? (
+                <Button
+                  onClick={stopRecording}
+                  variant="secondary"
+                  className="bg-red-500 text-white hover:bg-red-600"
+                >
+                  <span className="inline-block w-2 h-2 rounded-full bg-white mr-2 animate-pulse" />
+                  Stop & Save · {formatDuration(recordDurationMs)}
+                </Button>
+              ) : (
+                <Button onClick={startRecording} variant="secondary">
+                  ● Record
+                </Button>
+              )}
               <Button onClick={endConversation} variant="destructive">
                 End conversation
               </Button>
@@ -684,6 +762,11 @@ export function Studio() {
         {connectionError && (
           <div className="text-red-400 text-sm font-mono max-w-lg text-center">
             {connectionError}
+          </div>
+        )}
+        {recordError && (
+          <div className="text-red-400 text-sm font-mono max-w-lg text-center">
+            Recording error: {recordError}
           </div>
         )}
       </main>
