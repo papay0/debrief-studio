@@ -135,15 +135,22 @@ export function Studio() {
   const recorderRef = useRef<RecorderHandle | null>(null);
   const offlineMicRef = useRef<MediaStream | null>(null);
 
-  const [contentMode, setContentMode] = useState(false);
-  const contentModeRef = useRef(false);
-  contentModeRef.current = contentMode;
+  type ContentKind = "none" | "image" | "iframe";
+  const [contentKind, setContentKind] = useState<ContentKind>("none");
+  const contentKindRef = useRef<ContentKind>("none");
+  contentKindRef.current = contentKind;
   const contentImageRef = useRef<HTMLImageElement | null>(null);
   const contentFileInputRef = useRef<HTMLInputElement>(null);
   const contentScrollRef = useRef(0);
   const contentMaxScrollRef = useRef(0);
   const [urlInput, setUrlInput] = useState("");
-  const [loadingUrl, setLoadingUrl] = useState(false);
+  const [iframeUrl, setIframeUrl] = useState("");
+  const [iframeBox, setIframeBox] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
   const lastSearchRef = useRef<{ title: string; domain: string; at: number } | null>(
     null,
   );
@@ -407,26 +414,39 @@ export function Studio() {
       op.y += (targetY - op.y) * 0.08;
       op.vx = op.x - prevX;
 
-      // Render a Claudio-only scene (bg + office + avatar) for the right
-      // PIP in content mode. Done every frame since avatar/office animate.
-      renderBackground(claudioCtx, bgImg, W, H);
-      drawOffice(claudioCtx, {
-        flipped: false,
-        researching,
-        time: now,
-        canvasW: W,
-      });
+      // Render a Claudio close-up for the right PIP. Solid bg with a
+      // subtle blue glow, then the avatar drawn large and centered —
+      // he's a co-host in a PIP, not a tiny figure in a scene.
+      claudioCtx.fillStyle = "#0a1424";
+      claudioCtx.fillRect(0, 0, W, H);
+      const pipG = claudioCtx.createRadialGradient(
+        W / 2,
+        H / 2,
+        0,
+        W / 2,
+        H / 2,
+        W / 2,
+      );
+      pipG.addColorStop(0, "rgba(46, 124, 246, 0.35)");
+      pipG.addColorStop(1, "rgba(46, 124, 246, 0)");
+      claudioCtx.fillStyle = pipG;
+      claudioCtx.fillRect(0, 0, W, H);
+      claudioCtx.save();
+      claudioCtx.translate(W / 2, H / 2 + 60);
+      claudioCtx.scale(6, 6);
       drawAvatar(claudioCtx, {
-        cx: W / 2,
-        cy: AVATAR_Y,
+        cx: 0,
+        cy: 0,
         vx: 0,
         amp,
         talking,
         time: now,
       });
+      claudioCtx.restore();
 
       // Final composite to the visible canvas.
-      if (contentModeRef.current && contentImageRef.current) {
+      const ck = contentKindRef.current;
+      if (ck === "image" && contentImageRef.current) {
         const layout = computeContentLayout({ W, H });
         ctx.fillStyle = "#0a0a0a";
         ctx.fillRect(0, 0, W, H);
@@ -440,6 +460,15 @@ export function Studio() {
         if (contentScrollRef.current > maxScroll) {
           contentScrollRef.current = maxScroll;
         }
+        drawCameraPanel(ctx, sceneCanvas, layout.cameraLeft, W, H);
+        drawCameraPanel(ctx, claudioCanvas, layout.cameraRight, W, H);
+      } else if (ck === "iframe") {
+        const layout = computeContentLayout({ W, H });
+        ctx.fillStyle = "#0a0a0a";
+        ctx.fillRect(0, 0, W, H);
+        // Draw a placeholder frame in the content slot — the real
+        // DOM iframe sits on top of this area and covers it.
+        drawContentPanel(ctx, null, layout.content, 0);
         drawCameraPanel(ctx, sceneCanvas, layout.cameraLeft, W, H);
         drawCameraPanel(ctx, claudioCanvas, layout.cameraRight, W, H);
       } else {
@@ -488,7 +517,7 @@ export function Studio() {
       // Office + avatar draw ON TOP of chrome so they visually sit on
       // the lower-third bar like a ledge. Suppressed in content mode —
       // that layout uses a smaller camera PIP, no diorama.
-      if (!contentModeRef.current) {
+      if (contentKindRef.current === "none") {
         drawOffice(ctx, {
           flipped,
           researching,
@@ -684,9 +713,18 @@ export function Studio() {
   }
 
   async function startRecording() {
-    const canvas = canvasRef.current;
-    if (!canvas || isRecording) return;
+    if (isRecording) return;
     setRecordError(null);
+    if (contentKindRef.current === "iframe") {
+      await startTabRecording();
+    } else {
+      await startCanvasRecording();
+    }
+  }
+
+  async function startCanvasRecording() {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
     try {
       const streams: MediaStream[] = [];
       const handle = realtimeRef.current;
@@ -706,6 +744,66 @@ export function Studio() {
       setIsRecording(true);
     } catch (e) {
       setRecordError(e instanceof Error ? e.message : String(e));
+      offlineMicRef.current?.getTracks().forEach((t) => t.stop());
+      offlineMicRef.current = null;
+    }
+  }
+
+  async function startTabRecording() {
+    if (typeof navigator.mediaDevices.getDisplayMedia !== "function") {
+      setRecordError(
+        "Tab recording not supported in this browser. Use Chrome or Edge.",
+      );
+      return;
+    }
+    try {
+      const display = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: 30 },
+        audio: true,
+        // Chrome/Edge hint: default picker to the current tab.
+        // @ts-expect-error vendor option
+        preferCurrentTab: true,
+      });
+
+      // Audio: mic + tab audio (Claudio plays through the tab's <audio>
+      // element so he's already in tab audio — don't mix remoteStream
+      // separately or he doubles).
+      const streams: MediaStream[] = [];
+      const handle = realtimeRef.current;
+      if (handle) {
+        streams.push(handle.localStream);
+      } else {
+        const mic = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+          video: false,
+        });
+        offlineMicRef.current = mic;
+        streams.push(mic);
+      }
+      const tabAudioTracks = display.getAudioTracks();
+      if (tabAudioTracks.length > 0) {
+        streams.push(new MediaStream(tabAudioTracks));
+      }
+
+      const rec = startRecorder({ videoStream: display, audioStreams: streams });
+
+      // Browser's built-in "Stop sharing" button ends the track.
+      display.getVideoTracks()[0].addEventListener("ended", () => {
+        if (recorderRef.current === rec) void stopRecording();
+      });
+
+      recorderRef.current = rec;
+      setRecordDurationMs(0);
+      setIsRecording(true);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      // User cancelled the share picker — silent.
+      if (
+        !/denied|cancel|aborted/i.test(msg) &&
+        !msg.toLowerCase().includes("not allowed")
+      ) {
+        setRecordError(msg);
+      }
       offlineMicRef.current?.getTracks().forEach((t) => t.stop());
       offlineMicRef.current = null;
     }
@@ -741,7 +839,8 @@ export function Studio() {
     const img = new Image();
     img.onload = () => {
       contentImageRef.current = img;
-      setContentMode(true);
+      contentScrollRef.current = 0;
+      setContentKind("image");
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);
@@ -757,35 +856,52 @@ export function Studio() {
     e.target.value = "";
   }
 
-  function loadContentFromUrl(url: string) {
-    const trimmed = url.trim();
+  function loadIframe(raw: string) {
+    const trimmed = raw.trim();
     if (!trimmed) return;
-    setLoadingUrl(true);
+    const url = /^https?:\/\//i.test(trimmed) ? trimmed : "https://" + trimmed;
+    setIframeUrl(url);
+    setContentKind("iframe");
     setRecordError(null);
-    const img = new Image();
-    img.onload = () => {
-      contentImageRef.current = img;
-      contentScrollRef.current = 0;
-      setContentMode(true);
-      setLoadingUrl(false);
-    };
-    img.onerror = () => {
-      setRecordError("Failed to load URL screenshot.");
-      setLoadingUrl(false);
-    };
-    img.src = `/api/screenshot?url=${encodeURIComponent(trimmed)}`;
   }
 
   function clearContent() {
     contentImageRef.current = null;
-    setContentMode(false);
+    setIframeUrl("");
+    setContentKind("none");
   }
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    function update() {
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width === 0) return;
+      const scale = rect.width / W;
+      const panel = computeContentLayout({ W, H }).content;
+      setIframeBox({
+        left: rect.left + panel.x * scale,
+        top: rect.top + panel.y * scale,
+        width: panel.w * scale,
+        height: panel.h * scale,
+      });
+    }
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(canvas);
+    window.addEventListener("resize", update);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", update);
+    };
+  }, []);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
     function onWheel(e: WheelEvent) {
-      if (!contentModeRef.current) return;
+      if (contentKindRef.current !== "image") return;
       e.preventDefault();
       contentScrollRef.current = Math.max(
         0,
@@ -868,6 +984,25 @@ export function Studio() {
         <video ref={videoRef} playsInline muted className="hidden" />
         <audio ref={audioRef} autoPlay className="hidden" />
       </main>
+
+      {contentKind === "iframe" && iframeUrl && iframeBox && (
+        <iframe
+          src={iframeUrl}
+          style={{
+            position: "fixed",
+            left: iframeBox.left,
+            top: iframeBox.top,
+            width: iframeBox.width,
+            height: iframeBox.height,
+            border: "3px solid #2e7cf6",
+            borderRadius: 4,
+            background: "#f5f5f5",
+            zIndex: 20,
+          }}
+          allow="fullscreen; autoplay; encrypted-media; clipboard-read; clipboard-write"
+          referrerPolicy="no-referrer"
+        />
+      )}
 
       <aside className="w-[380px] shrink-0 border-l border-zinc-900 flex flex-col h-full overflow-y-auto">
         <div className="px-5 py-4 border-b border-zinc-900 flex items-baseline justify-between">
@@ -961,7 +1096,7 @@ export function Studio() {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                loadContentFromUrl(urlInput);
+                loadIframe(urlInput);
               }}
               className="flex gap-2"
             >
@@ -969,15 +1104,11 @@ export function Studio() {
                 type="url"
                 value={urlInput}
                 onChange={(e) => setUrlInput(e.target.value)}
-                placeholder="Paste a URL"
+                placeholder="Paste a URL (loads as live iframe)"
                 className="flex-1 min-w-0 rounded-md border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-sky-500"
               />
-              <Button
-                type="submit"
-                variant="secondary"
-                disabled={loadingUrl || !urlInput.trim()}
-              >
-                {loadingUrl ? "…" : "Go"}
+              <Button type="submit" variant="secondary" disabled={!urlInput.trim()}>
+                Go
               </Button>
             </form>
             <div className="flex gap-2">
@@ -988,7 +1119,7 @@ export function Studio() {
               >
                 📎 Image
               </Button>
-              {contentMode && (
+              {contentKind !== "none" && (
                 <Button onClick={clearContent} variant="secondary" className="flex-1">
                   ✕ Hide
                 </Button>
@@ -1001,6 +1132,11 @@ export function Studio() {
               className="hidden"
               onChange={onContentFileChange}
             />
+            {contentKind === "iframe" && (
+              <p className="text-xs text-zinc-500">
+                Live iframe. Record → pick <b>This tab</b> + check <b>Share tab audio</b>.
+              </p>
+            )}
           </div>
 
           <div className="flex flex-col gap-2 pt-2 border-t border-zinc-900">
@@ -1015,7 +1151,7 @@ export function Studio() {
               </Button>
             ) : (
               <Button onClick={startRecording} variant="secondary" className="w-full">
-                ● Record
+                ● {contentKind === "iframe" ? "Record Tab" : "Record"}
               </Button>
             )}
           {isLive ? (

@@ -40,7 +40,10 @@ export type RecorderHandle = {
 };
 
 export type StartRecorderOpts = {
-  canvas: HTMLCanvasElement;
+  /** Canvas to captureStream from. Ignored if videoStream is provided. */
+  canvas?: HTMLCanvasElement;
+  /** Pre-made video stream (e.g. from getDisplayMedia). Overrides canvas. */
+  videoStream?: MediaStream;
   audioStreams: MediaStream[];
   fps?: number;
   videoBitsPerSecond?: number;
@@ -54,11 +57,17 @@ export function startRecorder(opts: StartRecorderOpts): RecorderHandle {
   }
 
   const fps = opts.fps ?? 30;
-  const videoStream = opts.canvas.captureStream(fps);
+  let videoStream: MediaStream;
+  if (opts.videoStream) {
+    videoStream = opts.videoStream;
+  } else if (opts.canvas) {
+    videoStream = opts.canvas.captureStream(fps);
+  } else {
+    throw new Error("recorder requires either canvas or videoStream");
+  }
 
   const audioCtx = new AudioContext();
   const dest = audioCtx.createMediaStreamDestination();
-  const gainNodes: GainNode[] = [];
   for (const s of opts.audioStreams) {
     if (s.getAudioTracks().length === 0) continue;
     const src = audioCtx.createMediaStreamSource(s);
@@ -66,7 +75,6 @@ export function startRecorder(opts: StartRecorderOpts): RecorderHandle {
     gain.gain.value = 1.0;
     src.connect(gain);
     gain.connect(dest);
-    gainNodes.push(gain);
   }
 
   const combined = new MediaStream();
@@ -85,17 +93,20 @@ export function startRecorder(opts: StartRecorderOpts): RecorderHandle {
   });
 
   const startedAt = performance.now();
-  recorder.start(1000); // flush chunks every 1s
+  recorder.start(1000);
 
   async function stop() {
-    if (recorder.state === "inactive") {
-      throw new Error("Recorder already stopped");
+    // If the recorder is already inactive (e.g. the user clicked the
+    // browser's "Stop sharing" button during tab capture and MediaRecorder
+    // auto-stopped when its video track ended), skip straight to blob
+    // finalization instead of throwing.
+    if (recorder.state !== "inactive") {
+      const finished = new Promise<void>((resolve) => {
+        recorder.addEventListener("stop", () => resolve(), { once: true });
+      });
+      recorder.stop();
+      await finished;
     }
-    const finished = new Promise<void>((resolve) => {
-      recorder.addEventListener("stop", () => resolve(), { once: true });
-    });
-    recorder.stop();
-    await finished;
 
     videoStream.getTracks().forEach((t) => t.stop());
     try {
