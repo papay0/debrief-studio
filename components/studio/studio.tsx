@@ -145,6 +145,7 @@ export function Studio() {
   const contentMaxScrollRef = useRef(0);
   const [urlInput, setUrlInput] = useState("");
   const [iframeUrl, setIframeUrl] = useState("");
+  const iframeSnapshotRef = useRef<HTMLImageElement | null>(null);
   const [iframeBox, setIframeBox] = useState<{
     left: number;
     top: number;
@@ -460,17 +461,23 @@ export function Studio() {
         if (contentScrollRef.current > maxScroll) {
           contentScrollRef.current = maxScroll;
         }
-        drawCameraPanel(ctx, sceneCanvas, layout.cameraLeft, W, H);
-        drawCameraPanel(ctx, claudioCanvas, layout.cameraRight, W, H);
+        drawCameraPanel(ctx, sceneCanvas, layout.cameraHost, W, H);
+        drawCameraPanel(ctx, claudioCanvas, layout.cameraGuest, W, H);
       } else if (ck === "iframe") {
         const layout = computeContentLayout({ W, H });
         ctx.fillStyle = "#0a0a0a";
         ctx.fillRect(0, 0, W, H);
-        // Draw a placeholder frame in the content slot — the real
-        // DOM iframe sits on top of this area and covers it.
-        drawContentPanel(ctx, null, layout.content, 0);
-        drawCameraPanel(ctx, sceneCanvas, layout.cameraLeft, W, H);
-        drawCameraPanel(ctx, claudioCanvas, layout.cameraRight, W, H);
+        // Behind the real DOM iframe, draw whatever snapshot we have
+        // for this URL so the canvas bitmap (what plain Record
+        // captures) still has article content instead of a blank slot.
+        drawContentPanel(
+          ctx,
+          iframeSnapshotRef.current,
+          layout.content,
+          0,
+        );
+        drawCameraPanel(ctx, sceneCanvas, layout.cameraHost, W, H);
+        drawCameraPanel(ctx, claudioCanvas, layout.cameraGuest, W, H);
       } else {
         ctx.drawImage(sceneCanvas, 0, 0);
       }
@@ -757,10 +764,14 @@ export function Studio() {
       return;
     }
     try {
+      // preferCurrentTab lets the user share THIS tab — without it,
+      // Chrome excludes the initiating tab from the picker as a
+      // privacy measure (users would see an empty tab list). Tab
+      // capture via self-capture does composite cross-origin iframes
+      // into the stream, contrary to my earlier hypothesis.
       const display = await navigator.mediaDevices.getDisplayMedia({
         video: { frameRate: 30 },
         audio: true,
-        // Chrome/Edge hint: default picker to the current tab.
         // @ts-expect-error vendor option
         preferCurrentTab: true,
       });
@@ -863,10 +874,58 @@ export function Studio() {
     setIframeUrl(url);
     setContentKind("iframe");
     setRecordError(null);
+    iframeSnapshotRef.current = null;
+    fetchSnapshotForCanvas(url);
+  }
+
+  // mShots returns a WordPress "generating" placeholder on the first
+  // hit for fresh URLs. Poll with cache-busting until the real image
+  // lands, then stop.
+  function fetchSnapshotForCanvas(url: string) {
+    const attempts = [0, 4000, 10000, 20000, 35000];
+    let cancelled = false;
+    attempts.forEach((delay, i) => {
+      setTimeout(() => {
+        if (cancelled) return;
+        // If user changed URL in the meantime, stop.
+        if (iframeUrl && iframeUrl !== url) return;
+        const img = new Image();
+        img.onload = () => {
+          // Heuristic: mShots placeholder is usually tiny or near-
+          // square. Real captures are wide (1600 wide). If we got a
+          // decent-sized wide image, lock it in and skip later polls.
+          const isWide = img.naturalWidth >= 1200;
+          iframeSnapshotRef.current = img;
+          if (isWide) cancelled = true;
+        };
+        img.onerror = () => {
+          /* try next */
+        };
+        img.src = `/api/screenshot?url=${encodeURIComponent(url)}&_t=${i}`;
+      }, delay);
+    });
+  }
+
+  function loadSnapshot(raw: string) {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const url = /^https?:\/\//i.test(trimmed) ? trimmed : "https://" + trimmed;
+    setRecordError(null);
+    const img = new Image();
+    img.onload = () => {
+      contentImageRef.current = img;
+      contentScrollRef.current = 0;
+      setContentKind("image");
+    };
+    img.onerror = () => {
+      setRecordError("Snapshot failed. Site may be blocking screenshots.");
+    };
+    img.src = `/api/screenshot?url=${encodeURIComponent(url)}`;
   }
 
   function clearContent() {
     contentImageRef.current = null;
+    iframeSnapshotRef.current = null;
     setIframeUrl("");
     setContentKind("none");
   }
@@ -934,7 +993,7 @@ export function Studio() {
     return () => window.removeEventListener("paste", onPaste);
   }, []);
 
-  function shareWithClaudio() {
+  async function shareWithClaudio() {
     const handle = realtimeRef.current;
     const canvas = canvasRef.current;
     if (!handle || !canvas) return;
@@ -945,13 +1004,52 @@ export function Studio() {
     const shareCtx = shareCanvas.getContext("2d");
     if (!shareCtx) return;
     shareCtx.drawImage(canvas, 0, 0, 960, 540);
-    const dataUrl = shareCanvas.toDataURL("image/jpeg", 0.72);
 
+    // Iframe content is a DOM element over the canvas, so the canvas
+    // has a blank placeholder in its content slot. Composite a real
+    // screenshot of the iframe's URL into that slot so Claudio sees
+    // the article, not the placeholder.
+    if (contentKindRef.current === "iframe" && iframeUrl) {
+      try {
+        const img = await loadImageFromUrl(
+          `/api/screenshot?url=${encodeURIComponent(iframeUrl)}`,
+        );
+        const layout = computeContentLayout({ W, H });
+        const s = 960 / W;
+        const panelX = layout.content.x * s;
+        const panelY = layout.content.y * s;
+        const panelW = layout.content.w * s;
+        const panelH = layout.content.h * s;
+        const fit = panelW / img.naturalWidth;
+        const renderedH = img.naturalHeight * fit;
+        shareCtx.save();
+        shareCtx.beginPath();
+        shareCtx.rect(panelX, panelY, panelW, panelH);
+        shareCtx.clip();
+        shareCtx.fillStyle = "#f5f5f5";
+        shareCtx.fillRect(panelX, panelY, panelW, panelH);
+        shareCtx.drawImage(img, panelX, panelY, panelW, renderedH);
+        shareCtx.restore();
+      } catch (err) {
+        console.warn("[share] iframe snapshot failed, sending canvas only", err);
+      }
+    }
+
+    const dataUrl = shareCanvas.toDataURL("image/jpeg", 0.72);
     const ok = sendImageToClaudio(handle, dataUrl);
     if (ok) {
       setShareFlash(true);
       setTimeout(() => setShareFlash(false), 1200);
     }
+  }
+
+  function loadImageFromUrl(src: string): Promise<HTMLImageElement> {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("image load failed"));
+      img.src = src;
+    });
   }
 
   async function endConversation() {
@@ -972,15 +1070,14 @@ export function Studio() {
 
   return (
     <div className="h-screen bg-zinc-950 text-zinc-100 flex overflow-hidden">
-      <main className="flex-1 flex items-center justify-center p-4 min-w-0">
-        <div className="w-full h-full max-h-full rounded-xl overflow-hidden border border-zinc-800 bg-black shadow-2xl shadow-black/40 flex items-center justify-center">
-          <canvas
-            ref={canvasRef}
-            width={W}
-            height={H}
-            className="w-auto h-auto max-w-full max-h-full"
-          />
-        </div>
+      <main className="flex-1 flex items-center justify-center p-4 min-w-0 min-h-0">
+        <canvas
+          ref={canvasRef}
+          width={W}
+          height={H}
+          className="max-w-full max-h-full w-auto h-auto rounded-xl border border-zinc-800 bg-black shadow-2xl shadow-black/40 block"
+          style={{ aspectRatio: `${W} / ${H}` }}
+        />
         <video ref={videoRef} playsInline muted className="hidden" />
         <audio ref={audioRef} autoPlay className="hidden" />
       </main>
@@ -1104,14 +1201,22 @@ export function Studio() {
                 type="url"
                 value={urlInput}
                 onChange={(e) => setUrlInput(e.target.value)}
-                placeholder="Paste a URL (loads as live iframe)"
+                placeholder="Paste a URL"
                 className="flex-1 min-w-0 rounded-md border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-sky-500"
               />
               <Button type="submit" variant="secondary" disabled={!urlInput.trim()}>
-                Go
+                Live
               </Button>
             </form>
             <div className="flex gap-2">
+              <Button
+                onClick={() => loadSnapshot(urlInput)}
+                variant="secondary"
+                className="flex-1"
+                disabled={!urlInput.trim()}
+              >
+                📸 Snapshot
+              </Button>
               <Button
                 onClick={() => contentFileInputRef.current?.click()}
                 variant="secondary"
@@ -1119,12 +1224,12 @@ export function Studio() {
               >
                 📎 Image
               </Button>
-              {contentKind !== "none" && (
-                <Button onClick={clearContent} variant="secondary" className="flex-1">
-                  ✕ Hide
-                </Button>
-              )}
             </div>
+            {contentKind !== "none" && (
+              <Button onClick={clearContent} variant="secondary" className="w-full">
+                ✕ Hide Content
+              </Button>
+            )}
             <input
               ref={contentFileInputRef}
               type="file"
@@ -1132,11 +1237,13 @@ export function Studio() {
               className="hidden"
               onChange={onContentFileChange}
             />
-            {contentKind === "iframe" && (
-              <p className="text-xs text-zinc-500">
-                Live iframe. Record → pick <b>This tab</b> + check <b>Share tab audio</b>.
-              </p>
-            )}
+            <p className="text-xs text-zinc-500 leading-relaxed">
+              <b>Live</b> mounts an iframe (some sites block via X-Frame-
+              Options — for those use <b>Snapshot</b>). <b>Record Tab</b>{" "}
+              opens Chrome&apos;s share picker with this tab preselected;
+              enable <b>Share tab audio</b> and click Share. Tab capture
+              records iframe content too.
+            </p>
           </div>
 
           <div className="flex flex-col gap-2 pt-2 border-t border-zinc-900">

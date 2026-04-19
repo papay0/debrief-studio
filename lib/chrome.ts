@@ -355,8 +355,8 @@ export type ContentLayoutOpts = {
 
 export type ContentLayout = {
   content: { x: number; y: number; w: number; h: number };
-  cameraLeft: { x: number; y: number; w: number; h: number };
-  cameraRight: { x: number; y: number; w: number; h: number };
+  cameraHost: { x: number; y: number; w: number; h: number };
+  cameraGuest: { x: number; y: number; w: number; h: number };
 };
 
 export function computeContentLayout(opts: ContentLayoutOpts): ContentLayout {
@@ -364,26 +364,26 @@ export function computeContentLayout(opts: ContentLayoutOpts): ContentLayout {
   const topPad = 170;
   const bottomPad = 170;
   const sidePad = 32;
-  const pipW = 360;
-  const pipH = Math.round(pipW * (H / W));
-  const pipY = topPad;
-  const gap = 24;
+  const pipW = 340;
+  const pipH = Math.round((pipW * 9) / 16); // 16:9
+  const pipGap = 18;
+  const colGap = 24;
 
-  const cameraLeft = { x: sidePad, y: pipY, w: pipW, h: pipH };
-  const cameraRight = {
-    x: W - sidePad - pipW,
-    y: pipY,
+  const cameraHost = { x: sidePad, y: topPad, w: pipW, h: pipH };
+  const cameraGuest = {
+    x: sidePad,
+    y: topPad + pipH + pipGap,
     w: pipW,
     h: pipH,
   };
-  const contentX = cameraLeft.x + pipW + gap;
+  const contentX = sidePad + pipW + colGap;
   const contentY = topPad;
-  const contentW = cameraRight.x - gap - contentX;
+  const contentW = W - contentX - sidePad;
   const contentH = H - topPad - bottomPad;
 
   return {
-    cameraLeft,
-    cameraRight,
+    cameraHost,
+    cameraGuest,
     content: { x: contentX, y: contentY, w: contentW, h: contentH },
   };
 }
