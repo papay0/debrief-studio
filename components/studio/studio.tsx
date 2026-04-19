@@ -10,7 +10,9 @@ import {
   type Matter,
 } from "@/lib/matting";
 import { BACKGROUNDS, renderBackground, type Background } from "@/lib/backgrounds";
-import { drawOrb } from "@/lib/orb";
+import { drawAvatar } from "@/lib/avatar";
+import { PERSONA_LIST, PERSONAS, type PersonaId } from "@/lib/personas";
+import { startRealtimeSession, type RealtimeHandle } from "@/lib/realtime";
 import {
   Select,
   SelectContent,
@@ -18,14 +20,41 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 
 const W = 1920;
 const H = 1080;
 
 const PERSON_RECT = { x: 0, y: 0, w: 1920, h: 1080 };
-const ORB = { cx: 1580, cy: 520, r: 210 };
+const AVATAR_Y = 890;
+const AVATAR_X_MARGIN = 140;
+const AVATAR_EDGE_MARGIN = 180;
 
 const CAMERA_STORAGE_KEY = "debrief-studio.camera-id";
+const PERSONA_STORAGE_KEY = "debrief-studio.persona";
+const BRIEFING_STORAGE_KEY = "debrief-studio.briefing";
+
+function findPersonBoundsX(
+  alpha: ImageData,
+  width: number,
+  height: number,
+): { minX: number; maxX: number } | null {
+  const data = alpha.data;
+  let minX = width;
+  let maxX = -1;
+  for (let y = 0; y < height; y += 3) {
+    const rowStart = y * width;
+    for (let x = 0; x < width; x += 2) {
+      const a = data[(rowStart + x) * 4 + 3];
+      if (a > 128) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+      }
+    }
+  }
+  return maxX >= 0 ? { minX, maxX } : null;
+}
 
 function coverCrop(srcW: number, srcH: number, dstW: number, dstH: number) {
   const srcAspect = srcW / srcH;
@@ -43,6 +72,7 @@ function coverCrop(srcW: number, srcH: number, dstW: number, dstH: number) {
 export function Studio() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const audioRef = useRef<HTMLAudioElement>(null);
 
   const [bg, setBg] = useState<Background>(BACKGROUNDS[0]);
   const bgRef = useRef(bg);
@@ -55,18 +85,54 @@ export function Studio() {
   const [deviceId, setDeviceId] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState(false);
 
+  const [persona, setPersona] = useState<PersonaId>("sassy");
+  const [briefing, setBriefing] = useState("");
+  const [connectionState, setConnectionState] = useState<
+    "idle" | "connecting" | "live" | "error"
+  >("idle");
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+
   const bgImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const matterRef = useRef<Matter | null>(null);
 
+  const realtimeRef = useRef<RealtimeHandle | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const analyserBufRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
+
+  const personBoundsRef = useRef<{ minX: number; maxX: number }>({
+    minX: W * 0.3,
+    maxX: W * 0.7,
+  });
+  const orbPosRef = useRef<{ x: number; y: number; vx: number }>({
+    x: W - AVATAR_EDGE_MARGIN,
+    y: AVATAR_Y,
+    vx: 0,
+  });
+
   useEffect(() => {
-    const saved = localStorage.getItem(CAMERA_STORAGE_KEY);
-    if (saved) setDeviceId(saved);
+    const camId = localStorage.getItem(CAMERA_STORAGE_KEY);
+    if (camId) setDeviceId(camId);
+    const savedPersona = localStorage.getItem(PERSONA_STORAGE_KEY);
+    if (savedPersona && savedPersona in PERSONAS) {
+      setPersona(savedPersona as PersonaId);
+    }
+    const savedBriefing = localStorage.getItem(BRIEFING_STORAGE_KEY);
+    if (savedBriefing) setBriefing(savedBriefing);
     setHydrated(true);
   }, []);
 
   useEffect(() => {
     if (deviceId) localStorage.setItem(CAMERA_STORAGE_KEY, deviceId);
   }, [deviceId]);
+
+  useEffect(() => {
+    localStorage.setItem(PERSONA_STORAGE_KEY, persona);
+  }, [persona]);
+
+  useEffect(() => {
+    localStorage.setItem(BRIEFING_STORAGE_KEY, briefing);
+  }, [briefing]);
 
   useEffect(() => {
     let cancelled = false;
@@ -122,6 +188,22 @@ export function Studio() {
         runMatting(matter, video, crop.sx, crop.sy, crop.sw, crop.sh)
           .then(() => {
             alphaCtx.putImageData(matter.alphaImageData, 0, 0);
+
+            const bounds = findPersonBoundsX(
+              matter.alphaImageData,
+              MATTE_W,
+              MATTE_H,
+            );
+            if (bounds) {
+              const scaleX = W / MATTE_W;
+              const mirroredMin = W - bounds.maxX * scaleX;
+              const mirroredMax = W - bounds.minX * scaleX;
+              personBoundsRef.current.minX =
+                personBoundsRef.current.minX * 0.82 + mirroredMin * 0.18;
+              personBoundsRef.current.maxX =
+                personBoundsRef.current.maxX * 0.82 + mirroredMax * 0.18;
+            }
+
             setError((prev) => (prev ? null : prev));
           })
           .catch((e) => {
@@ -161,13 +243,62 @@ export function Studio() {
       }
 
       const now = performance.now();
-      const breath = 0.5 + 0.5 * Math.sin(now / 640);
-      drawOrb(ctx, {
-        cx: ORB.cx,
-        cy: ORB.cy,
-        baseRadius: ORB.r,
-        amp: breath * 0.4,
-        talking: false,
+      let amp = 0;
+      let talking = false;
+      const analyser = analyserRef.current;
+      if (analyser) {
+        let buf = analyserBufRef.current;
+        if (!buf || buf.length !== analyser.frequencyBinCount) {
+          buf = new Uint8Array(analyser.frequencyBinCount);
+          analyserBufRef.current = buf;
+        }
+        analyser.getByteTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const v = (buf[i] - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / buf.length);
+        if (rms > 0.02) {
+          amp = Math.min(1, rms * 4);
+          talking = true;
+        }
+      }
+      if (!talking) {
+        const breath = 0.5 + 0.5 * Math.sin(now / 640);
+        amp = breath * 0.3;
+      }
+
+      const pb = personBoundsRef.current;
+      const leftSpace = Math.max(0, pb.minX - AVATAR_EDGE_MARGIN);
+      const rightSpace = Math.max(0, W - pb.maxX - AVATAR_EDGE_MARGIN);
+      let targetX: number;
+      if (rightSpace >= leftSpace) {
+        const lo = pb.maxX + AVATAR_X_MARGIN;
+        const hi = W - AVATAR_EDGE_MARGIN;
+        targetX = (lo + hi) / 2;
+      } else {
+        const lo = AVATAR_EDGE_MARGIN;
+        const hi = pb.minX - AVATAR_X_MARGIN;
+        targetX = (lo + hi) / 2;
+      }
+      targetX = Math.max(AVATAR_EDGE_MARGIN, Math.min(W - AVATAR_EDGE_MARGIN, targetX));
+      targetX += Math.sin(now / 3200) * 45;
+      const targetY = AVATAR_Y;
+
+      const op = orbPosRef.current;
+      const prevX = op.x;
+      op.x += (targetX - op.x) * 0.05;
+      op.y += (targetY - op.y) * 0.08;
+      op.vx = op.x - prevX;
+
+      drawAvatar(ctx, {
+        cx: op.x,
+        cy: op.y,
+        vx: op.vx,
+        amp,
+        talking,
+        time: now,
       });
     }
 
@@ -263,6 +394,61 @@ export function Studio() {
     return () => navigator.mediaDevices.removeEventListener("devicechange", refresh);
   }, []);
 
+  useEffect(() => {
+    return () => {
+      realtimeRef.current?.stop();
+      realtimeRef.current = null;
+      audioCtxRef.current?.close();
+      audioCtxRef.current = null;
+      analyserRef.current = null;
+    };
+  }, []);
+
+  async function startConversation() {
+    if (connectionState === "connecting" || connectionState === "live") return;
+    setConnectionState("connecting");
+    setConnectionError(null);
+    try {
+      const handle = await startRealtimeSession({ persona, briefing });
+      realtimeRef.current = handle;
+
+      const audioEl = audioRef.current!;
+      audioEl.srcObject = handle.remoteStream;
+      audioEl.play().catch(() => {
+        /* autoplay may fail on some browsers; element is muted-by-default elsewhere */
+      });
+
+      const ctx = new AudioContext();
+      audioCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(handle.remoteStream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      source.connect(analyser);
+      analyserRef.current = analyser;
+
+      setConnectionState("live");
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setConnectionError(msg);
+      setConnectionState("error");
+      realtimeRef.current?.stop();
+      realtimeRef.current = null;
+    }
+  }
+
+  function endConversation() {
+    realtimeRef.current?.stop();
+    realtimeRef.current = null;
+    audioCtxRef.current?.close();
+    audioCtxRef.current = null;
+    analyserRef.current = null;
+    if (audioRef.current) audioRef.current.srcObject = null;
+    setConnectionState("idle");
+  }
+
+  const isLive = connectionState === "live";
+  const isConnecting = connectionState === "connecting";
+
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col">
       <header className="px-6 py-4 border-b border-zinc-900 flex items-center justify-between">
@@ -270,7 +456,9 @@ export function Studio() {
           <h1 className="text-lg font-semibold tracking-tight">Debrief Studio</h1>
           <span className="text-xs text-zinc-500">news-desk, but the co-host is AI</span>
         </div>
-        <span className="text-xs text-zinc-500">{status}</span>
+        <span className="text-xs text-zinc-500">
+          {isLive ? "Live" : isConnecting ? "Connecting…" : status}
+        </span>
       </header>
 
       <main className="flex-1 flex flex-col items-center justify-center p-6 gap-5">
@@ -279,6 +467,21 @@ export function Studio() {
         </div>
 
         <video ref={videoRef} playsInline muted className="hidden" />
+        <audio ref={audioRef} autoPlay className="hidden" />
+
+        <div className="w-full max-w-6xl flex flex-col gap-2">
+          <label className="text-xs text-zinc-400 uppercase tracking-wide">
+            Briefing — paste article text, notes, or context for this segment
+          </label>
+          <Textarea
+            value={briefing}
+            onChange={(e) => setBriefing(e.target.value)}
+            placeholder="e.g. OpenAI just announced… / Paste article body here. Claudio will read this before the conversation starts."
+            rows={4}
+            disabled={isLive || isConnecting}
+            className="font-mono text-xs bg-zinc-900/60 border-zinc-800 resize-y"
+          />
+        </div>
 
         <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-3">
           <div className="flex items-center gap-3">
@@ -310,7 +513,7 @@ export function Studio() {
                 if (next) setBg(next);
               }}
             >
-              <SelectTrigger className="w-56">
+              <SelectTrigger className="w-52">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -322,11 +525,46 @@ export function Studio() {
               </SelectContent>
             </Select>
           </div>
+
+          <div className="flex items-center gap-3">
+            <label className="text-sm text-zinc-400">Persona</label>
+            <Select
+              value={persona}
+              onValueChange={(id) => setPersona(id as PersonaId)}
+              disabled={isLive || isConnecting}
+            >
+              <SelectTrigger className="w-48">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {PERSONA_LIST.map((p) => (
+                  <SelectItem key={p.id} value={p.id}>
+                    {p.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          {isLive ? (
+            <Button onClick={endConversation} variant="destructive">
+              End conversation
+            </Button>
+          ) : (
+            <Button onClick={startConversation} disabled={isConnecting}>
+              {isConnecting ? "Connecting…" : "Talk to Claudio"}
+            </Button>
+          )}
         </div>
 
         {error && (
           <div className="text-red-400 text-sm font-mono max-w-lg text-center">
             {error}
+          </div>
+        )}
+        {connectionError && (
+          <div className="text-red-400 text-sm font-mono max-w-lg text-center">
+            {connectionError}
           </div>
         )}
       </main>
