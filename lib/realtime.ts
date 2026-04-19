@@ -28,7 +28,16 @@ function formatSearchResults(data: TavilyResponse): string {
   return parts.join("\n\n");
 }
 
-async function handleServerEvent(raw: unknown, dc: RTCDataChannel): Promise<void> {
+export type ToolCallbacks = {
+  onToolStart?: (name: string) => void;
+  onToolEnd?: (name: string) => void;
+};
+
+async function handleServerEvent(
+  raw: unknown,
+  dc: RTCDataChannel,
+  callbacks: ToolCallbacks,
+): Promise<void> {
   if (typeof raw !== "string") return;
   let event: { type?: string; name?: string; call_id?: string; arguments?: string };
   try {
@@ -48,6 +57,8 @@ async function handleServerEvent(raw: unknown, dc: RTCDataChannel): Promise<void
   }
   const query = (args.query ?? "").trim();
   const callId = event.call_id;
+
+  callbacks.onToolStart?.("search_web");
 
   let output: string;
   if (!query) {
@@ -86,6 +97,8 @@ async function handleServerEvent(raw: unknown, dc: RTCDataChannel): Promise<void
   } catch (err) {
     console.error("[realtime] failed to send tool output", err);
   }
+
+  callbacks.onToolEnd?.("search_web");
 }
 
 export type RealtimeHandle = {
@@ -96,15 +109,43 @@ export type RealtimeHandle = {
   stop: () => void;
 };
 
+export function sendImageToClaudio(handle: RealtimeHandle, dataUrl: string): boolean {
+  if (handle.dc.readyState !== "open") return false;
+  try {
+    handle.dc.send(
+      JSON.stringify({
+        type: "conversation.item.create",
+        item: {
+          type: "message",
+          role: "user",
+          content: [
+            {
+              type: "input_image",
+              image_url: dataUrl,
+              detail: "auto",
+            },
+          ],
+        },
+      }),
+    );
+    return true;
+  } catch (err) {
+    console.error("[realtime] failed to send image", err);
+    return false;
+  }
+}
+
 export type StartOptions = {
   persona: PersonaId;
   briefing?: string;
+  onToolStart?: (name: string) => void;
+  onToolEnd?: (name: string) => void;
 };
 
 export async function startRealtimeSession(
   opts: StartOptions,
 ): Promise<RealtimeHandle> {
-  const { persona, briefing } = opts;
+  const { persona, briefing, onToolStart, onToolEnd } = opts;
   const sessionResp = await fetch("/api/realtime/session", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -121,6 +162,12 @@ export async function startRealtimeSession(
   }
 
   const pc = new RTCPeerConnection();
+  pc.addEventListener("connectionstatechange", () => {
+    console.log("[realtime] pc state:", pc.connectionState);
+  });
+  pc.addEventListener("iceconnectionstatechange", () => {
+    console.log("[realtime] ice state:", pc.iceConnectionState);
+  });
 
   const dc = pc.createDataChannel("oai-events");
 
@@ -162,7 +209,7 @@ export async function startRealtimeSession(
   await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
 
   dc.addEventListener("message", (event) => {
-    handleServerEvent(event.data, dc).catch((err) => {
+    handleServerEvent(event.data, dc, { onToolStart, onToolEnd }).catch((err) => {
       console.error("[realtime] server event handler failed", err);
     });
   });

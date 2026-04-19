@@ -11,8 +11,19 @@ import {
 } from "@/lib/matting";
 import { BACKGROUNDS, renderBackground, type Background } from "@/lib/backgrounds";
 import { drawAvatar } from "@/lib/avatar";
+import {
+  drawOffice,
+  stationCanvasX,
+  STATIONS,
+  STATION_IDS,
+  type StationId,
+} from "@/lib/scene";
 import { PERSONA_LIST, PERSONAS, type PersonaId } from "@/lib/personas";
-import { startRealtimeSession, type RealtimeHandle } from "@/lib/realtime";
+import {
+  startRealtimeSession,
+  sendImageToClaudio,
+  type RealtimeHandle,
+} from "@/lib/realtime";
 import {
   Select,
   SelectContent,
@@ -28,8 +39,15 @@ const H = 1080;
 
 const PERSON_RECT = { x: 0, y: 0, w: 1920, h: 1080 };
 const AVATAR_Y = 890;
-const AVATAR_X_MARGIN = 140;
-const AVATAR_EDGE_MARGIN = 180;
+const SAFE_SIDE_HYSTERESIS = 220;
+const WANDER_MIN_MS = 7000;
+const WANDER_MAX_MS = 14000;
+const ARRIVAL_EPSILON = 10;
+const RESEARCH_LINGER_MS = 2500;
+
+type SceneState =
+  | { kind: "at"; station: StationId; nextWanderAt: number }
+  | { kind: "walking"; from: StationId; to: StationId };
 
 const CAMERA_STORAGE_KEY = "debrief-studio.camera-id";
 const PERSONA_STORAGE_KEY = "debrief-studio.persona";
@@ -91,6 +109,7 @@ export function Studio() {
     "idle" | "connecting" | "live" | "error"
   >("idle");
   const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [shareFlash, setShareFlash] = useState(false);
 
   const bgImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const matterRef = useRef<Matter | null>(null);
@@ -105,10 +124,18 @@ export function Studio() {
     maxX: W * 0.7,
   });
   const orbPosRef = useRef<{ x: number; y: number; vx: number }>({
-    x: W - AVATAR_EDGE_MARGIN,
+    x: STATIONS.coffee.avatarX,
     y: AVATAR_Y,
     vx: 0,
   });
+  const sceneStateRef = useRef<SceneState>({
+    kind: "at",
+    station: "coffee",
+    nextWanderAt: 0,
+  });
+  const safeSideRef = useRef<"left" | "right">("right");
+  const researchingRef = useRef(false);
+  const researchUntilRef = useRef(0);
 
   useEffect(() => {
     const camId = localStorage.getItem(CAMERA_STORAGE_KEY);
@@ -218,6 +245,29 @@ export function Studio() {
       const bgImg = bgImagesRef.current.get(bgRef.current.id) ?? null;
       renderBackground(ctx, bgImg, W, H);
 
+      const now = performance.now();
+
+      const pb = personBoundsRef.current;
+      const leftRoom = Math.max(0, pb.minX);
+      const rightRoom = Math.max(0, W - pb.maxX);
+      const curSide = safeSideRef.current;
+      if (curSide === "right" && leftRoom > rightRoom + SAFE_SIDE_HYSTERESIS) {
+        safeSideRef.current = "left";
+      } else if (curSide === "left" && rightRoom > leftRoom + SAFE_SIDE_HYSTERESIS) {
+        safeSideRef.current = "right";
+      }
+      const flipped = safeSideRef.current === "left";
+
+      const researching =
+        researchingRef.current || now < researchUntilRef.current;
+
+      drawOffice(ctx, {
+        flipped,
+        researching,
+        time: now,
+        canvasW: W,
+      });
+
       if (matter?.ready) {
         personCtx.clearRect(0, 0, W, H);
         personCtx.save();
@@ -242,7 +292,6 @@ export function Studio() {
         ctx.drawImage(personCanvas, 0, 0);
       }
 
-      const now = performance.now();
       let amp = 0;
       let talking = false;
       const analyser = analyserRef.current;
@@ -269,26 +318,45 @@ export function Studio() {
         amp = breath * 0.3;
       }
 
-      const pb = personBoundsRef.current;
-      const leftSpace = Math.max(0, pb.minX - AVATAR_EDGE_MARGIN);
-      const rightSpace = Math.max(0, W - pb.maxX - AVATAR_EDGE_MARGIN);
-      let targetX: number;
-      if (rightSpace >= leftSpace) {
-        const lo = pb.maxX + AVATAR_X_MARGIN;
-        const hi = W - AVATAR_EDGE_MARGIN;
-        targetX = (lo + hi) / 2;
-      } else {
-        const lo = AVATAR_EDGE_MARGIN;
-        const hi = pb.minX - AVATAR_X_MARGIN;
-        targetX = (lo + hi) / 2;
+      const op = orbPosRef.current;
+      {
+        const s0 = sceneStateRef.current;
+        if (researching) {
+          const atDesk = s0.kind === "at" && s0.station === "desk";
+          const goingToDesk = s0.kind === "walking" && s0.to === "desk";
+          if (!atDesk && !goingToDesk) {
+            const from = s0.kind === "at" ? s0.station : s0.from;
+            sceneStateRef.current = { kind: "walking", from, to: "desk" };
+          }
+        }
       }
-      targetX = Math.max(AVATAR_EDGE_MARGIN, Math.min(W - AVATAR_EDGE_MARGIN, targetX));
-      targetX += Math.sin(now / 3200) * 45;
+      {
+        const s1 = sceneStateRef.current;
+        if (s1.kind === "walking") {
+          const tx = stationCanvasX(s1.to, flipped, W);
+          if (Math.abs(op.x - tx) < ARRIVAL_EPSILON) {
+            const wait =
+              WANDER_MIN_MS + Math.random() * (WANDER_MAX_MS - WANDER_MIN_MS);
+            sceneStateRef.current = {
+              kind: "at",
+              station: s1.to,
+              nextWanderAt: now + wait,
+            };
+          }
+        } else if (!talking && !researching && now >= s1.nextWanderAt) {
+          const others = STATION_IDS.filter((s) => s !== s1.station);
+          const to = others[Math.floor(Math.random() * others.length)];
+          sceneStateRef.current = { kind: "walking", from: s1.station, to };
+        }
+      }
+
+      const s = sceneStateRef.current;
+      const targetStation = s.kind === "walking" ? s.to : s.station;
+      const targetX = stationCanvasX(targetStation, flipped, W);
       const targetY = AVATAR_Y;
 
-      const op = orbPosRef.current;
       const prevX = op.x;
-      op.x += (targetX - op.x) * 0.05;
+      op.x += (targetX - op.x) * 0.06;
       op.y += (targetY - op.y) * 0.08;
       op.vx = op.x - prevX;
 
@@ -395,12 +463,20 @@ export function Studio() {
   }, []);
 
   useEffect(() => {
-    return () => {
+    function cleanup() {
       realtimeRef.current?.stop();
       realtimeRef.current = null;
       audioCtxRef.current?.close();
       audioCtxRef.current = null;
       analyserRef.current = null;
+    }
+    const onUnload = () => cleanup();
+    window.addEventListener("beforeunload", onUnload);
+    window.addEventListener("pagehide", onUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onUnload);
+      window.removeEventListener("pagehide", onUnload);
+      cleanup();
     };
   }, []);
 
@@ -409,7 +485,21 @@ export function Studio() {
     setConnectionState("connecting");
     setConnectionError(null);
     try {
-      const handle = await startRealtimeSession({ persona, briefing });
+      const handle = await startRealtimeSession({
+        persona,
+        briefing,
+        onToolStart: (name) => {
+          if (name === "search_web") {
+            researchingRef.current = true;
+          }
+        },
+        onToolEnd: (name) => {
+          if (name === "search_web") {
+            researchingRef.current = false;
+            researchUntilRef.current = performance.now() + RESEARCH_LINGER_MS;
+          }
+        },
+      });
       realtimeRef.current = handle;
 
       const audioEl = audioRef.current!;
@@ -433,6 +523,26 @@ export function Studio() {
       setConnectionState("error");
       realtimeRef.current?.stop();
       realtimeRef.current = null;
+    }
+  }
+
+  function shareWithClaudio() {
+    const handle = realtimeRef.current;
+    const canvas = canvasRef.current;
+    if (!handle || !canvas) return;
+
+    const shareCanvas = document.createElement("canvas");
+    shareCanvas.width = 960;
+    shareCanvas.height = 540;
+    const shareCtx = shareCanvas.getContext("2d");
+    if (!shareCtx) return;
+    shareCtx.drawImage(canvas, 0, 0, 960, 540);
+    const dataUrl = shareCanvas.toDataURL("image/jpeg", 0.72);
+
+    const ok = sendImageToClaudio(handle, dataUrl);
+    if (ok) {
+      setShareFlash(true);
+      setTimeout(() => setShareFlash(false), 1200);
     }
   }
 
@@ -547,9 +657,18 @@ export function Studio() {
           </div>
 
           {isLive ? (
-            <Button onClick={endConversation} variant="destructive">
-              End conversation
-            </Button>
+            <>
+              <Button
+                onClick={shareWithClaudio}
+                variant="secondary"
+                className={shareFlash ? "bg-sky-500 text-white" : ""}
+              >
+                {shareFlash ? "Shared ✓" : "Show Claudio"}
+              </Button>
+              <Button onClick={endConversation} variant="destructive">
+                End conversation
+              </Button>
+            </>
           ) : (
             <Button onClick={startConversation} disabled={isConnecting}>
               {isConnecting ? "Connecting…" : "Talk to Claudio"}
